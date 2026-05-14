@@ -1,0 +1,1007 @@
+// ============================================================
+// SAAS ECOMMERCE — PRISMA SCHEMA
+// PostgreSQL with row-level tenant isolation
+// ============================================================
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["fullTextSearch", "fullTextIndex"]
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ──────────────────────────────────────────────────────────────
+// ENUMS
+// ──────────────────────────────────────────────────────────────
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+  PENDING
+  DELETED
+}
+
+enum PlanName {
+  FREE
+  STARTER
+  GROWTH
+  ENTERPRISE
+}
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PROCESSING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+enum ProductStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+enum FulfillmentStatus {
+  UNFULFILLED
+  PARTIALLY_FULFILLED
+  FULFILLED
+  RETURNED
+}
+
+enum DiscountType {
+  PERCENTAGE
+  FIXED
+  FREE_SHIPPING
+  BUY_X_GET_Y
+}
+
+enum ShippingRateType {
+  FLAT_RATE
+  FREE
+  CALCULATED
+  PRICE_BASED
+  WEIGHT_BASED
+}
+
+enum UserRole {
+  OWNER
+  ADMIN
+  STAFF
+  CUSTOMER
+}
+
+enum DomainStatus {
+  PENDING
+  VERIFIED
+  FAILED
+}
+
+enum ReviewStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  LOGIN
+  LOGOUT
+  IMPERSONATE
+  SUSPEND
+  RESTORE
+  STRIPE_CONNECT
+  DOMAIN_VERIFY
+  ORDER_REFUND
+  BULK_ACTION
+}
+
+// ──────────────────────────────────────────────────────────────
+// GLOBAL TABLES (no tenantId)
+// ──────────────────────────────────────────────────────────────
+
+model Plan {
+  id          String   @id @default(cuid())
+  name        PlanName @unique
+  displayName String
+  description String?
+  price       Decimal  @db.Decimal(10, 2) // monthly USD
+  yearlyPrice Decimal? @db.Decimal(10, 2)
+  stripePriceId       String?
+  stripeYearlyPriceId String?
+
+  // Feature flags
+  maxProducts     Int     @default(50)
+  maxOrders       Int     @default(-1) // -1 = unlimited
+  maxStaff        Int     @default(1)
+  customDomain    Boolean @default(false)
+  analyticsAccess Boolean @default(false)
+  apiAccess       Boolean @default(false)
+  emailMarketing  Boolean @default(false)
+  prioritySupport Boolean @default(false)
+  customTheme     Boolean @default(false)
+  abandonedCart   Boolean @default(false)
+
+  tenants Tenant[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("plans")
+}
+
+model PlatformAdmin {
+  id        String  @id @default(cuid())
+  email     String  @unique
+  name      String?
+  password  String // hashed
+  isSuperAdmin Boolean @default(false)
+
+  auditLogs AuditLog[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("platform_admins")
+}
+
+model AuditLog {
+  id              String      @id @default(cuid())
+  action          AuditAction
+  entityType      String
+  entityId        String?
+  tenantId        String?
+  platformAdminId String?
+  userId          String?
+  metadata        Json?
+  ipAddress       String?
+  userAgent       String?
+
+  platformAdmin PlatformAdmin? @relation(fields: [platformAdminId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([platformAdminId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ──────────────────────────────────────────────────────────────
+// TENANT (core multi-tenancy)
+// ──────────────────────────────────────────────────────────────
+
+model Tenant {
+  id          String       @id @default(cuid())
+  name        String
+  slug        String       @unique
+  status      TenantStatus @default(PENDING)
+  planId      String
+  plan        Plan         @relation(fields: [planId], references: [id])
+
+  // Stripe Connect
+  stripeAccountId        String?  @unique
+  stripeOnboardingDone   Boolean  @default(false)
+  stripeChargesEnabled   Boolean  @default(false)
+  stripePayoutsEnabled   Boolean  @default(false)
+
+  // Soft-delete
+  deletedAt       DateTime?
+  deletionReason  String?
+
+  // Billing
+  currentPeriodStart DateTime?
+  currentPeriodEnd   DateTime?
+  subscriptionId     String?
+
+  // Relations
+  store      Store?
+  users      User[]
+  domains    Domain[]
+  products   Product[]
+  categories Category[]
+  orders     Order[]
+  customers  Customer[]
+  coupons    Coupon[]
+  settings   StoreSetting?
+  theme      StoreTheme?
+  analyticsEvents AnalyticsEvent[]
+  webhooks   Webhook[]
+  emailTemplates EmailTemplate[]
+  shippingZones  ShippingZone[]
+  taxRules       TaxRule[]
+  announcements  Announcement[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([slug])
+  @@index([status])
+  @@map("tenants")
+}
+
+// ──────────────────────────────────────────────────────────────
+// DOMAIN (custom domain routing)
+// ──────────────────────────────────────────────────────────────
+
+model Domain {
+  id         String       @id @default(cuid())
+  tenantId   String
+  tenant     Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  domain     String       @unique
+  status     DomainStatus @default(PENDING)
+  txtRecord  String?      // DNS verification record
+  verifiedAt DateTime?
+  isPrimary  Boolean      @default(false)
+  sslStatus  String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@index([domain])
+  @@map("domains")
+}
+
+// ──────────────────────────────────────────────────────────────
+// USER (merchant/staff — separate from customers)
+// ──────────────────────────────────────────────────────────────
+
+model User {
+  id            String   @id @default(cuid())
+  tenantId      String
+  tenant        Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  email         String
+  name          String?
+  password      String?  // hashed, null if OAuth
+  role          UserRole @default(STAFF)
+  avatar        String?
+  emailVerified DateTime?
+  isActive      Boolean  @default(true)
+
+  // NextAuth
+  accounts Account[]
+  sessions Session[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, email])
+  @@index([tenantId])
+  @@index([email])
+  @@map("users")
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  user              User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+  @@map("accounts")
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expires      DateTime
+  tenantId     String
+
+  @@index([userId])
+  @@index([tenantId])
+  @@map("sessions")
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+// ──────────────────────────────────────────────────────────────
+// STORE
+// ──────────────────────────────────────────────────────────────
+
+model Store {
+  id          String  @id @default(cuid())
+  tenantId    String  @unique
+  tenant      Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name        String
+  description String? @db.Text
+  logo        String?
+  favicon     String?
+  email       String?
+  phone       String?
+  currency    String  @default("USD")
+  countryCode String  @default("US")
+  timezone    String  @default("UTC")
+  weightUnit  String  @default("kg")
+  dimensionUnit String @default("cm")
+
+  // Address
+  addressLine1 String?
+  addressLine2 String?
+  city         String?
+  state        String?
+  postalCode   String?
+  country      String?
+
+  // SEO
+  metaTitle       String?
+  metaDescription String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("stores")
+}
+
+model StoreSetting {
+  id       String @id @default(cuid())
+  tenantId String @unique
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // Checkout settings
+  guestCheckout        Boolean @default(true)
+  requirePhoneNumber   Boolean @default(false)
+  shippingAddressEnabled Boolean @default(true)
+  billingAddressEnabled  Boolean @default(false)
+  orderNotesEnabled      Boolean @default(true)
+  inventoryTracking      Boolean @default(true)
+  lowStockThreshold      Int     @default(5)
+  outOfStockPurchase     Boolean @default(false)
+
+  // Payment methods
+  stripeEnabled       Boolean @default(false)
+  applePay            Boolean @default(false)
+  googlePay           Boolean @default(false)
+  codEnabled          Boolean @default(false)
+
+  // Notifications
+  orderConfirmationEmail Boolean @default(true)
+  shippingNotification   Boolean @default(true)
+  refundNotification     Boolean @default(true)
+  reviewNotification     Boolean @default(true)
+  lowStockAlert          Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("store_settings")
+}
+
+model StoreTheme {
+  id       String @id @default(cuid())
+  tenantId String @unique
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  layout      String @default("classic") // classic | modern | minimal
+  primaryColor   String @default("#000000")
+  secondaryColor String @default("#6b7280")
+  accentColor    String @default("#3b82f6")
+  backgroundColor String @default("#ffffff")
+  textColor      String @default("#111827")
+  fontFamily     String @default("Inter")
+  headingFont    String @default("Inter")
+  borderRadius   String @default("8px")
+  customCss      String? @db.Text
+
+  // Banner / hero
+  heroBannerImage  String?
+  heroBannerTitle  String?
+  heroBannerSubtitle String?
+  heroBannerCta    String?
+  heroBannerCtaUrl String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("store_themes")
+}
+
+// ──────────────────────────────────────────────────────────────
+// CATEGORY
+// ──────────────────────────────────────────────────────────────
+
+model Category {
+  id          String   @id @default(cuid())
+  tenantId    String
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name        String
+  slug        String
+  description String?  @db.Text
+  image       String?
+  parentId    String?
+  parent      Category? @relation("CategoryToSubcategory", fields: [parentId], references: [id])
+  children    Category[] @relation("CategoryToSubcategory")
+  sortOrder   Int      @default(0)
+  isActive    Boolean  @default(true)
+  metaTitle   String?
+  metaDescription String?
+
+  products    Product[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, slug])
+  @@index([tenantId])
+  @@index([tenantId, isActive])
+  @@map("categories")
+}
+
+// ──────────────────────────────────────────────────────────────
+// PRODUCT
+// ──────────────────────────────────────────────────────────────
+
+model Product {
+  id          String        @id @default(cuid())
+  tenantId    String
+  tenant      Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  categoryId  String?
+  category    Category?     @relation(fields: [categoryId], references: [id])
+  name        String
+  slug        String
+  description String?       @db.Text
+  shortDescription String?
+  status      ProductStatus @default(DRAFT)
+  price       Decimal       @db.Decimal(10, 2)
+  compareAtPrice Decimal?   @db.Decimal(10, 2)
+  costPrice   Decimal?      @db.Decimal(10, 2)
+  sku         String?
+  barcode     String?
+  weight      Decimal?      @db.Decimal(10, 3)
+  weightUnit  String?
+  taxable     Boolean       @default(true)
+  taxRate     Decimal?      @db.Decimal(5, 2)
+  requiresShipping Boolean  @default(true)
+
+  // Inventory (main — used if no variants)
+  trackInventory Boolean @default(false)
+  inventoryQty   Int     @default(0)
+  allowBackorder Boolean @default(false)
+
+  // SEO
+  metaTitle       String?
+  metaDescription String?
+  metaKeywords    String?
+
+  // Flags
+  isFeatured     Boolean @default(false)
+  isDigital      Boolean @default(false)
+  publishedAt    DateTime?
+
+  // Relations
+  images     ProductImage[]
+  variants   ProductVariant[]
+  attributes ProductAttribute[]
+  orderItems OrderItem[]
+  reviews    Review[]
+  tags       ProductTag[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, slug])
+  @@index([tenantId])
+  @@index([tenantId, status])
+  @@index([tenantId, categoryId])
+  @@index([tenantId, isFeatured])
+  @@index([tenantId, createdAt])
+  @@map("products")
+}
+
+model ProductImage {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  url       String
+  altText   String?
+  sortOrder Int      @default(0)
+  isPrimary Boolean  @default(false)
+
+  createdAt DateTime @default(now())
+
+  @@index([productId])
+  @@map("product_images")
+}
+
+model ProductAttribute {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  name      String   // e.g. "Color", "Size"
+  values    String[] // e.g. ["Red", "Blue", "Green"]
+  sortOrder Int      @default(0)
+
+  @@index([productId])
+  @@map("product_attributes")
+}
+
+model ProductVariant {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  sku       String?
+  barcode   String?
+  title     String   // e.g. "Red / L"
+  options   Json     // { "Color": "Red", "Size": "L" }
+  price     Decimal  @db.Decimal(10, 2)
+  compareAtPrice Decimal? @db.Decimal(10, 2)
+  costPrice Decimal? @db.Decimal(10, 2)
+  weight    Decimal? @db.Decimal(10, 3)
+  image     String?
+  trackInventory Boolean @default(true)
+  inventoryQty   Int     @default(0)
+  allowBackorder Boolean @default(false)
+  isDefault Boolean @default(false)
+  sortOrder Int     @default(0)
+
+  orderItems OrderItem[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([productId])
+  @@map("product_variants")
+}
+
+model ProductTag {
+  id        String  @id @default(cuid())
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  tag       String
+
+  @@unique([productId, tag])
+  @@index([productId])
+  @@map("product_tags")
+}
+
+// ──────────────────────────────────────────────────────────────
+// CUSTOMER (storefront shoppers)
+// ──────────────────────────────────────────────────────────────
+
+model Customer {
+  id               String  @id @default(cuid())
+  tenantId         String
+  tenant           Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  email            String
+  firstName        String?
+  lastName         String?
+  phone            String?
+  avatar           String?
+  passwordHash     String?
+  isActive         Boolean @default(true)
+  emailVerified    Boolean @default(false)
+  marketingConsent Boolean @default(false)
+  notes            String? @db.Text
+  tags             String[]
+  totalSpent       Decimal @default(0) @db.Decimal(10, 2)
+  orderCount       Int     @default(0)
+  lastOrderAt      DateTime?
+
+  orders    Order[]
+  addresses CustomerAddress[]
+  reviews   Review[]
+  wishlist  WishlistItem[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, email])
+  @@index([tenantId])
+  @@index([tenantId, email])
+  @@index([tenantId, createdAt])
+  @@map("customers")
+}
+
+model CustomerAddress {
+  id         String   @id @default(cuid())
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  isDefault  Boolean  @default(false)
+  firstName  String
+  lastName   String
+  company    String?
+  address1   String
+  address2   String?
+  city       String
+  state      String?
+  postalCode String
+  country    String
+  phone      String?
+
+  @@index([customerId])
+  @@map("customer_addresses")
+}
+
+model WishlistItem {
+  id         String   @id @default(cuid())
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  productId  String
+
+  createdAt DateTime @default(now())
+
+  @@unique([customerId, productId])
+  @@map("wishlist_items")
+}
+
+// ──────────────────────────────────────────────────────────────
+// ORDER
+// ──────────────────────────────────────────────────────────────
+
+model Order {
+  id          String            @id @default(cuid())
+  tenantId    String
+  tenant      Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customerId  String?
+  customer    Customer?         @relation(fields: [customerId], references: [id])
+  orderNumber String
+  status      OrderStatus       @default(PENDING)
+  paymentStatus PaymentStatus   @default(PENDING)
+  fulfillmentStatus FulfillmentStatus @default(UNFULFILLED)
+
+  // Pricing
+  subtotal     Decimal @db.Decimal(10, 2)
+  shippingCost Decimal @default(0) @db.Decimal(10, 2)
+  taxAmount    Decimal @default(0) @db.Decimal(10, 2)
+  discountAmount Decimal @default(0) @db.Decimal(10, 2)
+  total        Decimal @db.Decimal(10, 2)
+  currency     String  @default("USD")
+
+  // Payment
+  stripePaymentIntentId String? @unique
+  stripeChargeId        String?
+
+  // Shipping address
+  shippingFirstName String?
+  shippingLastName  String?
+  shippingCompany   String?
+  shippingAddress1  String?
+  shippingAddress2  String?
+  shippingCity      String?
+  shippingState     String?
+  shippingPostalCode String?
+  shippingCountry   String?
+  shippingPhone     String?
+
+  // Guest checkout
+  guestEmail String?
+
+  // Coupon
+  couponId   String?
+  couponCode String?
+
+  // Fulfillment
+  trackingNumber  String?
+  trackingUrl     String?
+  shippingCarrier String?
+  shippedAt       DateTime?
+  deliveredAt     DateTime?
+
+  // Notes
+  customerNote String?  @db.Text
+  staffNote    String?  @db.Text
+
+  // Refund
+  refundedAmount Decimal @default(0) @db.Decimal(10, 2)
+  refundedAt     DateTime?
+
+  // Idempotency
+  idempotencyKey String? @unique
+
+  items     OrderItem[]
+  refunds   OrderRefund[]
+  events    OrderEvent[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, orderNumber])
+  @@index([tenantId])
+  @@index([tenantId, status])
+  @@index([tenantId, createdAt])
+  @@index([tenantId, customerId])
+  @@index([stripePaymentIntentId])
+  @@map("orders")
+}
+
+model OrderItem {
+  id         String  @id @default(cuid())
+  orderId    String
+  order      Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId  String
+  product    Product @relation(fields: [productId], references: [id])
+  variantId  String?
+  variant    ProductVariant? @relation(fields: [variantId], references: [id])
+  name       String  // snapshot
+  sku        String?
+  image      String?
+  variantTitle String?
+  price      Decimal @db.Decimal(10, 2) // snapshot
+  quantity   Int
+  totalPrice Decimal @db.Decimal(10, 2)
+  weight     Decimal? @db.Decimal(10, 3)
+  taxRate    Decimal? @db.Decimal(5, 2)
+  taxAmount  Decimal? @db.Decimal(10, 2)
+
+  @@index([orderId])
+  @@index([productId])
+  @@map("order_items")
+}
+
+model OrderEvent {
+  id       String @id @default(cuid())
+  orderId  String
+  order    Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  message  String
+  metadata Json?
+  createdBy String? // userId or "system"
+
+  createdAt DateTime @default(now())
+
+  @@index([orderId])
+  @@map("order_events")
+}
+
+model OrderRefund {
+  id      String @id @default(cuid())
+  orderId String
+  order   Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  amount  Decimal @db.Decimal(10, 2)
+  reason  String?
+  stripeRefundId String? @unique
+  processedBy    String?
+
+  createdAt DateTime @default(now())
+
+  @@index([orderId])
+  @@map("order_refunds")
+}
+
+// ──────────────────────────────────────────────────────────────
+// COUPON
+// ──────────────────────────────────────────────────────────────
+
+model Coupon {
+  id          String       @id @default(cuid())
+  tenantId    String
+  tenant      Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  code        String
+  type        DiscountType
+  value       Decimal      @db.Decimal(10, 2) // percent or fixed amount
+  minOrderAmount Decimal?  @db.Decimal(10, 2)
+  maxDiscountAmount Decimal? @db.Decimal(10, 2)
+  usageLimit  Int?         // null = unlimited
+  usageCount  Int          @default(0)
+  perUserLimit Int?
+  isActive    Boolean      @default(true)
+  startsAt    DateTime?
+  expiresAt   DateTime?
+  productIds  String[]     // restrict to specific products
+  categoryIds String[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, code])
+  @@index([tenantId])
+  @@index([tenantId, isActive])
+  @@map("coupons")
+}
+
+// ──────────────────────────────────────────────────────────────
+// REVIEW
+// ──────────────────────────────────────────────────────────────
+
+model Review {
+  id         String       @id @default(cuid())
+  tenantId   String
+  productId  String
+  product    Product      @relation(fields: [productId], references: [id], onDelete: Cascade)
+  customerId String?
+  customer   Customer?    @relation(fields: [customerId], references: [id])
+  rating     Int          // 1-5
+  title      String?
+  body       String?      @db.Text
+  status     ReviewStatus @default(PENDING)
+  isVerified Boolean      @default(false) // verified purchase
+  helpfulCount Int        @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@index([productId])
+  @@index([tenantId, status])
+  @@map("reviews")
+}
+
+// ──────────────────────────────────────────────────────────────
+// SHIPPING
+// ──────────────────────────────────────────────────────────────
+
+model ShippingZone {
+  id       String @id @default(cuid())
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name     String
+  countries String[] // ISO country codes
+  isDefault Boolean @default(false)
+
+  rates ShippingRate[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@map("shipping_zones")
+}
+
+model ShippingRate {
+  id             String           @id @default(cuid())
+  zoneId         String
+  zone           ShippingZone     @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+  name           String
+  type           ShippingRateType @default(FLAT_RATE)
+  price          Decimal          @default(0) @db.Decimal(10, 2)
+  minOrderAmount Decimal?         @db.Decimal(10, 2)
+  maxOrderAmount Decimal?         @db.Decimal(10, 2)
+  minWeight      Decimal?         @db.Decimal(10, 3)
+  maxWeight      Decimal?         @db.Decimal(10, 3)
+  estimatedDaysMin Int?
+  estimatedDaysMax Int?
+
+  @@index([zoneId])
+  @@map("shipping_rates")
+}
+
+// ──────────────────────────────────────────────────────────────
+// TAX
+// ──────────────────────────────────────────────────────────────
+
+model TaxRule {
+  id        String  @id @default(cuid())
+  tenantId  String
+  tenant    Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name      String
+  rate      Decimal @db.Decimal(5, 2)
+  country   String
+  state     String?
+  isDefault Boolean @default(false)
+  isEnabled Boolean @default(true)
+
+  @@index([tenantId])
+  @@map("tax_rules")
+}
+
+// ──────────────────────────────────────────────────────────────
+// WEBHOOK
+// ──────────────────────────────────────────────────────────────
+
+model Webhook {
+  id         String   @id @default(cuid())
+  tenantId   String
+  tenant     Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  url        String
+  secret     String
+  events     String[] // order.created, product.updated, etc.
+  isActive   Boolean  @default(true)
+  lastCalledAt DateTime?
+  failureCount Int    @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@map("webhooks")
+}
+
+// ──────────────────────────────────────────────────────────────
+// EMAIL TEMPLATES
+// ──────────────────────────────────────────────────────────────
+
+model EmailTemplate {
+  id       String @id @default(cuid())
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name     String // order_confirmation, shipping_notification, etc.
+  subject  String
+  body     String @db.Text
+  isCustom Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, name])
+  @@index([tenantId])
+  @@map("email_templates")
+}
+
+// ──────────────────────────────────────────────────────────────
+// ANALYTICS
+// ──────────────────────────────────────────────────────────────
+
+model AnalyticsEvent {
+  id         String  @id @default(cuid())
+  tenantId   String
+  tenant     Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  eventType  String  // page_view, product_view, add_to_cart, checkout_start, purchase
+  sessionId  String?
+  customerId String?
+  productId  String?
+  orderId    String?
+  metadata   Json?
+  ipAddress  String?
+  userAgent  String?
+  country    String?
+  city       String?
+  referrer   String?
+  path       String?
+
+  createdAt DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([tenantId, eventType])
+  @@index([tenantId, createdAt])
+  @@index([tenantId, sessionId])
+  @@map("analytics_events")
+}
+
+// ──────────────────────────────────────────────────────────────
+// ANNOUNCEMENT
+// ──────────────────────────────────────────────────────────────
+
+model Announcement {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  message   String
+  linkUrl   String?
+  linkText  String?
+  bgColor   String   @default("#000000")
+  textColor String   @default("#ffffff")
+  isActive  Boolean  @default(true)
+  startsAt  DateTime?
+  endsAt    DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@map("announcements")
+}
